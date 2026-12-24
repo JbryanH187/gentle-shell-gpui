@@ -237,7 +237,12 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
     // Keep the lock file stable: the OS releases its lock when the last
     // holder closes it, including after an unexpected process exit.
-    let ownership = Arc::new(local::acquire_state_lock(paths)?);
+    let instance = saved::new_id();
+    let ownership = Arc::new(local::acquire_state_lock(
+        paths,
+        &instance,
+        &options.args(),
+    )?);
     // An older server may not participate in the lock but can still answer.
     // Check without publishing our endpoint before fallible initialization.
     local::ensure_available(paths)?;
@@ -307,7 +312,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             error: None,
         }),
         role: Mutex::new(Role::load(&paths.dir)),
-        instance: saved::new_id(),
+        instance,
         hub: Mutex::default(),
         #[cfg(unix)]
         terminals,
@@ -504,7 +509,7 @@ struct Server {
     /// Sign-in helpers ([`crate::login`]), for the same clients.
     logins: Arc<crate::login::Logins>,
     // Drop last: detached client workers and other fields may still write.
-    _ownership: Option<Arc<std::fs::File>>,
+    _ownership: Option<Arc<local::StateLock>>,
 }
 
 /// Phone access: how it is switched, and while it serves, where.
@@ -5414,7 +5419,7 @@ mod tests {
         let mut server = test_server("arc-lock", None);
         #[cfg(not(unix))]
         let mut server = test_server("arc-lock");
-        Arc::get_mut(&mut server).unwrap()._ownership = Some(Arc::new(file));
+        Arc::get_mut(&mut server).unwrap()._ownership = Some(Arc::new(file.into()));
         let worker = server.clone();
         drop(server);
         let contender = std::fs::OpenOptions::new()

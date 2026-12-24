@@ -175,16 +175,52 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("could not open {}", path.display()))
 }
 
+/// Identity recorded in `<state>/server.pid` while a server holds
+/// `<state>/server.lock`. Advisory: liveness stays with the locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockOwner {
+    pub pid: u32,
+    pub instance: String,
+    pub args: Vec<String>,
+}
+
+/// The held state-directory ownership lock (`server.lock`) and the
+/// `server.pid` record written under it. Dropping removes the record first,
+/// then releases the lock.
+pub struct StateLock {
+    _file: std::fs::File,
+    pid_path: Option<std::path::PathBuf>,
+}
+
+impl From<std::fs::File> for StateLock {
+    /// A lock without an identity record.
+    fn from(file: std::fs::File) -> Self {
+        Self {
+            _file: file,
+            pid_path: None,
+        }
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        if let Some(path) = self.pid_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Acquire the state-directory ownership lock (`server.lock`), retrying
 /// briefly so a transient shared probe from [`bind_in_progress`] never aborts
-/// a legitimate startup.
-pub fn acquire_state_lock(paths: &Paths) -> Result<std::fs::File> {
+/// a legitimate startup, then record `instance` and `args` in `server.pid`
+/// (replacing a crashed predecessor's leftover) before anything is published.
+pub fn acquire_state_lock(paths: &Paths, instance: &str, args: &[String]) -> Result<StateLock> {
     let lock_path = paths.state_lock();
     let file = open_lock_file(&lock_path)?;
     let until = std::time::Instant::now() + LOCK_RETRY_DEADLINE;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => break,
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -194,6 +230,84 @@ pub fn acquire_state_lock(paths: &Paths) -> Result<std::fs::File> {
             }
         }
     }
+    let pid_path = paths.pid();
+    let _ = std::fs::remove_file(&pid_path);
+    let record = serde_json::json!({
+        "pid": std::process::id(),
+        "instance": instance,
+        "args": args,
+    });
+    write_atomically(&pid_path, format!("{record}\n").as_bytes())?;
+    Ok(StateLock {
+        _file: file,
+        pid_path: Some(pid_path),
+    })
+}
+
+/// The owner recorded in `server.pid` text, if it parses.
+fn parse_owner(text: &str) -> Option<LockOwner> {
+    let record: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let pid = record["pid"].as_u64().and_then(|p| u32::try_from(p).ok())?;
+    let instance = record["instance"].as_str()?.to_string();
+    let args = record["args"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(LockOwner {
+        pid,
+        instance,
+        args,
+    })
+}
+
+/// Who owns the state folder according to `<state>/server.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockState {
+    /// No server holds the lock: none runs, or one that predates the lock.
+    Unlocked,
+    /// A server holds the lock and has published its identity.
+    Owned(LockOwner),
+    /// A server holds the lock but its identity can't be read: it has not
+    /// recorded `server.pid` yet, already removed it, or predates it. Two
+    /// legacy holders swapping the lock cannot be told apart.
+    Unknown,
+}
+
+/// The current [`LockState`], read in one pass: the lock is held both before
+/// and after `server.pid` is read, so the identity belongs to the holder seen.
+#[allow(dead_code)] // read by the lifecycle commands (next slice)
+pub fn lock_state(paths: &Paths) -> LockState {
+    if !file_lock_held(&paths.state_lock()) {
+        return LockState::Unlocked;
+    }
+    let text = std::fs::read_to_string(paths.pid()).ok();
+    if !file_lock_held(&paths.state_lock()) {
+        return LockState::Unlocked;
+    }
+    match text.as_deref().and_then(parse_owner) {
+        Some(owner) => LockState::Owned(owner),
+        None => LockState::Unknown,
+    }
+}
+
+/// Identity recorded in `<state>/server.pid` while a server holds the lock.
+#[allow(dead_code)] // read by the lifecycle commands (next slice)
+pub fn lock_owner(paths: &Paths) -> Option<LockOwner> {
+    match lock_state(paths) {
+        LockState::Owned(owner) => Some(owner),
+        LockState::Unlocked | LockState::Unknown => None,
+    }
+}
+
+/// PID of [`lock_owner`].
+#[allow(dead_code)] // read by the lifecycle commands (next slice)
+pub fn lock_owner_pid(paths: &Paths) -> Option<u32> {
+    lock_owner(paths).map(|owner| owner.pid)
 }
 
 /// Acquire an exclusive lock on `file`, retrying briefly so a transient shared
@@ -352,7 +466,6 @@ impl Drop for StagedFile {
 
 /// Write `bytes` to `file` through a temporary file renamed over it, so a
 /// client never reads half of it.
-#[cfg(test)]
 fn write_atomically(file: &Path, bytes: &[u8]) -> Result<()> {
     StagedFile::create(file, bytes)?.publish(file)
 }
@@ -361,6 +474,65 @@ fn write_atomically(file: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn temp_paths(tag: &str) -> (std::path::PathBuf, Paths) {
+        let dir = std::env::temp_dir().join(format!("gss-pid-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+        (dir, paths)
+    }
+
+    #[test]
+    fn state_lock_records_the_owner_and_removes_it_on_drop() {
+        let (dir, paths) = temp_paths("record");
+        assert_eq!(lock_state(&paths), LockState::Unlocked);
+        let args = vec!["--web=1".to_string()];
+        let lock = acquire_state_lock(&paths, "inst-1", &args).unwrap();
+        assert!(!paths.endpoint.exists(), "recorded before publishing");
+        let owner = LockOwner {
+            pid: std::process::id(),
+            instance: "inst-1".into(),
+            args,
+        };
+        assert_eq!(lock_state(&paths), LockState::Owned(owner.clone()));
+        assert_eq!(lock_owner(&paths), Some(owner));
+        assert_eq!(lock_owner_pid(&paths), Some(std::process::id()));
+        drop(lock);
+        assert!(!paths.pid().exists());
+        assert_eq!(lock_state(&paths), LockState::Unlocked);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn state_lock_replaces_a_crashed_predecessors_record() {
+        let (dir, paths) = temp_paths("stale");
+        std::fs::write(
+            paths.pid(),
+            r#"{"pid":1,"instance":"old","args":["--tailnet=9"]}"#,
+        )
+        .unwrap();
+        assert_eq!(lock_state(&paths), LockState::Unlocked);
+        let _lock = acquire_state_lock(&paths, "new", &[]).unwrap();
+        let owner = lock_owner(&paths).unwrap();
+        assert_eq!(owner.instance, "new");
+        assert!(owner.args.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_or_missing_record_while_locked_is_unknown() {
+        let (dir, paths) = temp_paths("unknown");
+        let legacy = open_lock_file(&paths.state_lock()).unwrap();
+        legacy.try_lock().unwrap();
+        assert_eq!(lock_state(&paths), LockState::Unknown);
+        std::fs::write(paths.pid(), "{damaged").unwrap();
+        assert_eq!(lock_state(&paths), LockState::Unknown);
+        assert_eq!(lock_owner_pid(&paths), None);
+        drop(legacy);
+        assert_eq!(lock_state(&paths), LockState::Unlocked);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn only_the_right_token_opens_the_door() {

@@ -98,8 +98,11 @@ fn independent_directories_and_restart_after_stop_and_crash() {
     let second = root.join("second");
     let server = Server::start(first.clone());
     let other = Server::start(second);
+    let record = std::fs::read_to_string(first.join("server.pid")).unwrap();
+    assert!(record.contains("\"instance\""), "{record}");
     drop(server);
     assert!(first.join("server.lock").exists());
+    assert!(!first.join("server.pid").exists());
     let mut restarted = Server::start(first.clone());
     restarted.child.kill().unwrap();
     restarted.child.wait().unwrap();

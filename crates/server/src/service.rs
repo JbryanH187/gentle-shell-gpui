@@ -957,8 +957,8 @@ mod tests {
         let winner = std::thread::spawn(move || {
             // Mirrors `host::serve`: acquire `server.lock` first, then pause
             // before reaching `Listener::bind_checked` (`server.bind.lock`).
-            let _ownership =
-                local::acquire_state_lock(&winner_paths).expect("winner acquires state lock");
+            let _ownership = local::acquire_state_lock(&winner_paths, "winner", &[])
+                .expect("winner acquires state lock");
             paused_tx.send(()).unwrap();
             resume_rx.recv().unwrap();
 

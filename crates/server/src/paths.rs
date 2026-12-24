@@ -59,6 +59,12 @@ impl Paths {
         self.dir.join("server.lock")
     }
 
+    /// Advisory record of who holds `server.lock`: pid, instance id and
+    /// start options. Written while the lock is held, removed on release.
+    pub fn pid(&self) -> PathBuf {
+        self.dir.join("server.pid")
+    }
+
     /// Exclusive lock file held by the running listener for its lifetime after
     /// its endpoint is published.
     pub fn lock(&self) -> PathBuf {
